@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import io
@@ -55,6 +56,13 @@ MAX_QUEUED_IMAGES_PER_SESSION = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 12000
 MAX_IMAGE_PIXELS = 40_000_000
+CAPTURE_CLIP_TTL_SECONDS = 10 * 60
+MAX_CLIPS_PER_SESSION = 5
+MAX_QUEUED_CLIPS_PER_SESSION = 2
+MAX_CLIP_BYTES = 16 * 1024 * 1024
+# Enforced by the capture page (auto-stop). The server cannot verify
+# duration without ffprobe; see v3-design.md for that tradeoff.
+MAX_CLIP_SECONDS = 15
 
 CAPTURE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -66,6 +74,9 @@ CAPTURE_SECURITY_HEADERS = {
         "script-src 'unsafe-inline'; "
         "style-src 'unsafe-inline'; "
         "connect-src 'self'; "
+        # blob: lets the page show the live/recorded clip preview.
+        # It does not allow loading media from any network origin.
+        "media-src blob:; "
         "base-uri 'none'; "
         "form-action 'none'; "
         "frame-ancestors 'none'"
@@ -73,6 +84,9 @@ CAPTURE_SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
+    # Only this page may ask for camera/microphone, and only after
+    # the user taps Record Clip (getUserMedia still prompts).
+    "Permissions-Policy": "camera=(self), microphone=(self)",
 }
 
 
@@ -84,11 +98,20 @@ class QueuedImage:
 
 
 @dataclass
+class QueuedClip:
+    data: bytes
+    clip_format: str  # "webm" or "mp4"
+    expires_at: float
+
+
+@dataclass
 class CaptureSession:
     token_hash: bytes
     session_expires_at: float
     photos_sent: int = 0
     queue: list[QueuedImage] = field(default_factory=list)
+    clips_sent: int = 0
+    clip_queue: list[QueuedClip] = field(default_factory=list)
 
 
 _capture_sessions: dict[str, CaptureSession] = {}
@@ -108,11 +131,14 @@ def _cleanup_capture_sessions_locked(now: float) -> None:
         session.queue = [
             image for image in session.queue if now < image.expires_at
         ]
+        session.clip_queue = [
+            clip for clip in session.clip_queue if now < clip.expires_at
+        ]
 
         # The session stops accepting uploads 15 minutes after
         # creation, but already-queued images stay retrievable
         # until they expire or are retrieved.
-        if now >= session.session_expires_at and not session.queue:
+        if now >= session.session_expires_at and not session.queue and not session.clip_queue:
             expired_ids.append(capture_id)
 
     for capture_id in expired_ids:
@@ -255,6 +281,33 @@ def _validate_image_data(data: bytes) -> str | None:
     return detected_format
 
 
+_MP4_MAJOR_BRANDS = {
+    b"isom", b"iso2", b"iso5", b"iso6", b"avc1",
+    b"mp41", b"mp42", b"dash", b"M4V ", b"M4VH", b"M4VP",
+}
+
+
+def _detect_clip_format(data: bytes) -> str | None:
+    """
+    Container sniff only: WebM (EBML header) or MP4 (ftyp box with a
+    known major brand). Without ffprobe/ffmpeg on the server this
+    cannot verify codec, duration, or that the stream decodes; the
+    byte limit, session caps, and client-side 15-second auto-stop
+    bound the risk. See v3-design.md.
+    """
+    if len(data) >= 4 and data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+
+    if (
+        len(data) >= 12
+        and data[4:8] == b"ftyp"
+        and data[8:12] in _MP4_MAJOR_BRANDS
+    ):
+        return "mp4"
+
+    return None
+
+
 mcp = FastMCP(
     "Muse Research",
     transport_security=TransportSecuritySettings(
@@ -315,10 +368,11 @@ def request_phone_photo() -> dict:
     """
     Create a phone-camera capture session link.
 
-    The link stays usable for up to 10 photos over 15 minutes. The
-    camera does not open until the user taps Open Camera on the
+    The link stays usable for up to 10 photos and 5 short video
+    clips (15 seconds each) over 15 minutes. The camera does not
+    open until the user taps Open Camera or Record Clip on the
     capture page and grants any permission Android or the browser
-    requests; each picture sends automatically after it is taken.
+    requests; each picture/clip sends automatically afterward.
     """
     now = time.time()
     capture_id = secrets.token_urlsafe(18)
@@ -350,10 +404,13 @@ def request_phone_photo() -> dict:
         "capture_url": f"{PUBLIC_BASE_URL}/capture#{capture_token}",
         "expires_in_seconds": CAPTURE_SESSION_TTL_SECONDS,
         "max_photos": MAX_PHOTOS_PER_SESSION,
+        "max_clips": MAX_CLIPS_PER_SESSION,
+        "max_clip_seconds": MAX_CLIP_SECONDS,
         "instructions": (
-            "Open the capture link on your phone and tap Open Camera. "
-            "Each picture sends to Muse automatically after you take "
-            "it. The link works for up to 10 photos for 15 minutes."
+            "Open the capture link on your phone. Tap Open Camera "
+            "for a photo, or Record Clip for a video up to 15 "
+            "seconds. Each sends to Muse automatically. The link "
+            "works for up to 10 photos and 5 clips for 15 minutes."
         ),
     }
 
@@ -375,15 +432,25 @@ def phone_photo_status(capture_id: str) -> dict:
                 "capture_id": capture_id,
                 "status": "expired_or_not_found",
                 "queued": 0,
+                "queued_clips": 0,
             }
 
         return {
             "capture_id": capture_id,
-            "status": "ready" if session.queue else "waiting_for_photo",
+            "status": (
+                "ready"
+                if session.queue or session.clip_queue
+                else "waiting_for_photo"
+            ),
             "queued": len(session.queue),
+            "queued_clips": len(session.clip_queue),
             "photos_sent": session.photos_sent,
             "photos_remaining": max(
                 0, MAX_PHOTOS_PER_SESSION - session.photos_sent
+            ),
+            "clips_sent": session.clips_sent,
+            "clips_remaining": max(
+                0, MAX_CLIPS_PER_SESSION - session.clips_sent
             ),
             "session_expires_in_seconds": max(
                 0, int(session.session_expires_at - now)
@@ -391,6 +458,11 @@ def phone_photo_status(capture_id: str) -> dict:
             "oldest_image_expires_in_seconds": (
                 max(0, int(session.queue[0].expires_at - now))
                 if session.queue
+                else None
+            ),
+            "oldest_clip_expires_in_seconds": (
+                max(0, int(session.clip_queue[0].expires_at - now))
+                if session.clip_queue
                 else None
             ),
         }
@@ -438,6 +510,57 @@ def get_phone_photo(capture_id: str) -> Image:
     return image
 
 
+@mcp.tool()
+def get_phone_clip(capture_id: str) -> dict:
+    """
+    Retrieve the oldest queued phone video clip.
+
+    MCP has no video content type comparable to Image, so the clip
+    is returned base64-encoded in a dict (about 33% larger than
+    the raw bytes; a 16 MB clip becomes roughly 21 MB of text).
+    The client decodes it to a file and extracts frames locally.
+    The server deletes its in-memory copy after encoding.
+    """
+    if not CAPTURE_ID_RE.fullmatch(capture_id):
+        raise ValueError("Invalid capture_id.")
+
+    now = time.time()
+
+    with _capture_lock:
+        _cleanup_capture_sessions_locked(now)
+        session = _capture_sessions.get(capture_id)
+
+        if session is None:
+            raise ValueError("Capture session expired or was not found.")
+
+        if not session.clip_queue:
+            raise ValueError("No phone clip is waiting yet.")
+
+        queued = session.clip_queue[0]
+        encoded = base64.b64encode(queued.data).decode("ascii")
+
+        # Verify the encoding round-trips before deleting the only
+        # server copy, mirroring get_phone_photo's conversion check.
+        if len(base64.b64decode(encoded)) != len(queued.data):
+            raise RuntimeError("Clip encoding verification failed.")
+
+        result = {
+            "capture_id": capture_id,
+            "format": queued.clip_format,
+            "mime_type": (
+                "video/webm" if queued.clip_format == "webm"
+                else "video/mp4"
+            ),
+            "size_bytes": len(queued.data),
+            "data_base64": encoded,
+        }
+
+        session.clip_queue.pop(0)
+        _cleanup_capture_sessions_locked(now)
+
+    return result
+
+
 CAPTURE_PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -446,7 +569,7 @@ CAPTURE_PAGE = """<!doctype html>
     name="viewport"
     content="width=device-width, initial-scale=1, viewport-fit=cover"
   >
-  <title>Send photos to Muse</title>
+  <title>Send photos and clips to Muse</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -510,14 +633,36 @@ CAPTURE_PAGE = """<!doctype html>
     }
 
     #openCamera,
-    #retrySend {
+    #recordClip,
+    #retrySend,
+    #retryClip {
       background: Highlight;
       color: HighlightText;
     }
 
     #retrySend[hidden],
+    #retryClip[hidden],
+    #stopClip[hidden],
+    #preview[hidden],
+    #recording[hidden],
     #photoInput {
       display: none;
+    }
+
+    #stopClip {
+      background: #b00020;
+      color: #fff;
+    }
+
+    #preview {
+      width: 100%;
+      border-radius: 14px;
+      background: #000;
+    }
+
+    #recording {
+      font-weight: 700;
+      color: #b00020;
     }
 
     #status {
@@ -528,14 +673,16 @@ CAPTURE_PAGE = """<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Send photos to Muse</h1>
+    <h1>Send photos and clips to Muse</h1>
 
     <p class="privacy">
-      Your camera will open only after you tap
-      <strong>Open Camera</strong>. Each picture sends to Muse
-      automatically right after you take it &mdash; there is no
-      preview step. This link works for up to 10 photos for
-      15 minutes.
+      Your camera opens only after you tap
+      <strong>Open Camera</strong> or <strong>Record Clip</strong>.
+      Each picture or clip sends to Muse automatically &mdash;
+      there is no preview step. Clips record video and sound for
+      up to 15 seconds, stop on their own, and you can stop early.
+      Nothing records in the background. This link works for up
+      to 10 photos and 5 clips for 15 minutes.
     </p>
 
     <input
@@ -553,8 +700,26 @@ CAPTURE_PAGE = """<!doctype html>
       Retry Sending
     </button>
 
+    <button id="recordClip" type="button" disabled>
+      Record Clip (up to 15 seconds)
+    </button>
+
+    <p id="recording" hidden>
+      &#9679; Recording&hellip; <span id="countdown">15</span>s left
+    </p>
+
+    <video id="preview" hidden autoplay muted playsinline></video>
+
+    <button id="stopClip" type="button" hidden>
+      Stop and Send
+    </button>
+
+    <button id="retryClip" type="button" hidden>
+      Retry Sending Clip
+    </button>
+
     <p id="status" role="status" aria-live="polite">
-      Checking this photo link...
+      Checking this link...
     </p>
   </main>
   <script>
@@ -598,7 +763,11 @@ CAPTURE_PAGE = """<!doctype html>
         }
 
         openCameraButton.disabled = false;
-        setStatus("Photo link ready. Tap Open Camera when you are ready.");
+        recordClipButton.disabled = false;
+        setStatus(
+          "Link ready. Tap Open Camera for a photo, or " +
+          "Record Clip for a short video."
+        );
       } catch (error) {
         setStatus(
           "This photo link is invalid or expired. " +
@@ -756,6 +925,218 @@ CAPTURE_PAGE = """<!doctype html>
       }
     });
 
+    // ---- Short video clips (v3) ----
+    const recordClipButton = document.getElementById("recordClip");
+    const stopClipButton = document.getElementById("stopClip");
+    const retryClipButton = document.getElementById("retryClip");
+    const preview = document.getElementById("preview");
+    const recordingNote = document.getElementById("recording");
+    const countdown = document.getElementById("countdown");
+
+    const MAX_CLIP_BYTES = 16 * 1024 * 1024;
+    const MAX_CLIP_MS = 15000;
+
+    let mediaStream = null;
+    let mediaRecorder = null;
+    let clipChunks = [];
+    let clipTimer = null;
+    let countdownTimer = null;
+    let pendingClip = null;
+    let sendingClip = false;
+
+    function pickClipMimeType() {
+      const candidates = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm",
+        "video/mp4"
+      ];
+      for (const type of candidates) {
+        if (window.MediaRecorder &&
+            MediaRecorder.isTypeSupported(type)) {
+          return type;
+        }
+      }
+      return "";
+    }
+
+    function stopTracks() {
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+      }
+      preview.srcObject = null;
+      preview.hidden = true;
+      recordingNote.hidden = true;
+      stopClipButton.hidden = true;
+      if (clipTimer) { clearTimeout(clipTimer); clipTimer = null; }
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    }
+
+    async function sendPendingClip() {
+      if (!pendingClip || sendingClip) {
+        return;
+      }
+      sendingClip = true;
+      recordClipButton.disabled = true;
+      openCameraButton.disabled = true;
+      retryClipButton.hidden = true;
+      setStatus("Sending clip securely...");
+
+      try {
+        const response = await fetch("/capture/upload-clip", {
+          method: "POST",
+          headers: {
+            "Content-Type": pendingClip.type || "video/webm",
+            "X-Capture-Token": captureToken
+          },
+          body: pendingClip
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(result.error || "Upload failed");
+        }
+        pendingClip = null;
+        openCameraButton.disabled = false;
+        if (result.clips_remaining > 0) {
+          recordClipButton.textContent =
+            "Record Another Clip (up to 15 seconds)";
+          recordClipButton.disabled = false;
+          setStatus(
+            "Clip sent \u2713 (" + result.clips_sent + " of 5). " +
+            "Record another, take a photo, or return to Muse."
+          );
+        } else {
+          recordClipButton.hidden = true;
+          setStatus(
+            "Clip sent \u2713. That was the last clip for this " +
+            "link. Return to Muse."
+          );
+        }
+      } catch (error) {
+        retryClipButton.hidden = false;
+        recordClipButton.disabled = false;
+        openCameraButton.disabled = false;
+        setStatus(
+          "The clip could not be sent: " + error.message +
+          " Tap Retry Sending Clip to try again."
+        );
+      } finally {
+        sendingClip = false;
+      }
+    }
+
+    async function startClip() {
+      if (!navigator.mediaDevices ||
+          !navigator.mediaDevices.getUserMedia ||
+          !window.MediaRecorder) {
+        setStatus(
+          "Video recording is not supported in this browser. " +
+          "Photos still work."
+        );
+        return;
+      }
+
+      recordClipButton.disabled = true;
+      openCameraButton.disabled = true;
+      retryClipButton.hidden = true;
+      setStatus("Asking for camera and microphone...");
+
+      try {
+        // Camera+mic open only here, after the tap, and Android/
+        // the browser still shows its own permission prompt.
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280, max: 1280 },
+            height: { ideal: 720, max: 720 }
+          },
+          audio: true
+        });
+      } catch (error) {
+        recordClipButton.disabled = false;
+        openCameraButton.disabled = false;
+        setStatus(
+          "Camera/microphone permission was not granted, so " +
+          "nothing recorded."
+        );
+        return;
+      }
+
+      preview.srcObject = mediaStream;
+      preview.hidden = false;
+      recordingNote.hidden = false;
+      stopClipButton.hidden = false;
+      clipChunks = [];
+
+      const mimeType = pickClipMimeType();
+      mediaRecorder = new MediaRecorder(mediaStream, {
+        mimeType: mimeType || undefined,
+        // ~6 Mbps video + 128 kbps audio stays under 8 Mbps;
+        // 15 seconds at that rate is roughly 11-12 MB.
+        videoBitsPerSecond: 6000000,
+        audioBitsPerSecond: 128000
+      });
+
+      mediaRecorder.addEventListener("dataavailable", (event) => {
+        if (event.data && event.data.size > 0) {
+          clipChunks.push(event.data);
+        }
+      });
+
+      mediaRecorder.addEventListener("stop", async () => {
+        const type = mediaRecorder.mimeType || mimeType ||
+          "video/webm";
+        const clip = new Blob(clipChunks, { type: type });
+        clipChunks = [];
+        stopTracks();
+
+        if (clip.size === 0) {
+          recordClipButton.disabled = false;
+          openCameraButton.disabled = false;
+          setStatus("That clip was empty. Please try again.");
+          return;
+        }
+        if (clip.size > MAX_CLIP_BYTES) {
+          recordClipButton.disabled = false;
+          openCameraButton.disabled = false;
+          setStatus("That clip is too large. Please record again.");
+          return;
+        }
+
+        // Auto-send, same as photos: no preview/Send tap. The
+        // user chose to record and could stop it early.
+        pendingClip = clip;
+        await sendPendingClip();
+      });
+
+      mediaRecorder.start(1000);
+
+      let secondsLeft = 15;
+      countdown.textContent = String(secondsLeft);
+      setStatus("Recording. Tap Stop and Send when you are done.");
+      countdownTimer = setInterval(() => {
+        secondsLeft -= 1;
+        countdown.textContent = String(Math.max(0, secondsLeft));
+      }, 1000);
+      clipTimer = setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          mediaRecorder.stop();
+        }
+      }, MAX_CLIP_MS);
+    }
+
+    recordClipButton.addEventListener("click", startClip);
+    retryClipButton.addEventListener("click", sendPendingClip);
+    stopClipButton.addEventListener("click", () => {
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+    });
+
     validateCaptureToken();
   </script>
 </body>
@@ -827,25 +1208,58 @@ def _capture_upload_blocker(
     return None
 
 
+def _capture_clip_blocker(
+    session: CaptureSession,
+) -> JSONResponse | None:
+    """Return an error response if this session cannot take a clip."""
+    if time.time() >= session.session_expires_at:
+        return _capture_error(
+            "This link has expired. Ask Muse for a new link.",
+            410,
+        )
+
+    if session.clips_sent >= MAX_CLIPS_PER_SESSION:
+        return _capture_error(
+            "This link has reached its 5-clip limit. "
+            "Ask Muse for a new link.",
+            410,
+        )
+
+    if len(session.clip_queue) >= MAX_QUEUED_CLIPS_PER_SESSION:
+        return _capture_error(
+            "Muse has not picked up the last clips yet. "
+            "Wait a moment and try again.",
+            409,
+        )
+
+    return None
+
+
 async def capture_validate(request: Request):
     session = _capture_session_for_request(request)
 
     if session is None:
         return _capture_error(
-            "This photo link is invalid or has expired.",
+            "This link is invalid or has expired.",
             404,
         )
 
-    blocker = _capture_upload_blocker(session)
-    if blocker is not None:
-        return blocker
+    if time.time() >= session.session_expires_at:
+        return _capture_error(
+            "This link has expired. Ask Muse for a new link.",
+            410,
+        )
 
     return JSONResponse(
         {
             "status": "ready",
             "photos_sent": session.photos_sent,
-            "photos_remaining": (
-                MAX_PHOTOS_PER_SESSION - session.photos_sent
+            "photos_remaining": max(
+                0, MAX_PHOTOS_PER_SESSION - session.photos_sent
+            ),
+            "clips_sent": session.clips_sent,
+            "clips_remaining": max(
+                0, MAX_CLIPS_PER_SESSION - session.clips_sent
             ),
         },
         headers=CAPTURE_SECURITY_HEADERS,
@@ -992,6 +1406,130 @@ async def capture_upload(request: Request):
         _capture_upload_lock.release()
 
 
+async def _capture_upload_clip_inner(request: Request):
+    session = _capture_session_for_request(request)
+
+    if session is None:
+        return _capture_error(
+            "This link is invalid or has expired.",
+            404,
+        )
+
+    blocker = _capture_clip_blocker(session)
+    if blocker is not None:
+        return blocker
+
+    content_length = request.headers.get("content-length")
+
+    if content_length is not None:
+        try:
+            declared_bytes = int(content_length)
+        except ValueError:
+            return _capture_error("Invalid Content-Length.", 400)
+
+        if declared_bytes < 0:
+            return _capture_error("Invalid Content-Length.", 400)
+
+        if declared_bytes > MAX_CLIP_BYTES:
+            return _capture_error(
+                "The uploaded clip is too large.",
+                413,
+            )
+
+    chunks = []
+    total_bytes = 0
+
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+
+        if total_bytes > MAX_CLIP_BYTES:
+            return _capture_error(
+                "The uploaded clip is too large.",
+                413,
+            )
+
+        chunks.append(chunk)
+
+    clip_data = b"".join(chunks)
+    clip_format = _detect_clip_format(clip_data)
+
+    if clip_format is None:
+        return _capture_error(
+            "Only WebM or MP4 video clips are accepted.",
+            415,
+        )
+
+    token = request.headers.get("x-capture-token", "")
+    now = time.time()
+
+    with _capture_lock:
+        _cleanup_capture_sessions_locked(now)
+        session = _find_capture_by_token_locked(token)
+
+        if session is None:
+            return _capture_error(
+                "This link is invalid or has expired.",
+                404,
+            )
+
+        blocker = _capture_clip_blocker(session)
+        if blocker is not None:
+            return blocker
+
+        session.clip_queue.append(
+            QueuedClip(
+                data=clip_data,
+                clip_format=clip_format,
+                expires_at=now + CAPTURE_CLIP_TTL_SECONDS,
+            )
+        )
+        session.clips_sent += 1
+        clips_sent = session.clips_sent
+
+    return JSONResponse(
+        {
+            "status": "received",
+            "clips_sent": clips_sent,
+            "clips_remaining": MAX_CLIPS_PER_SESSION - clips_sent,
+            "message": (
+                "Clip received. It will be deleted after Muse "
+                "retrieves it or when it expires."
+            ),
+        },
+        headers=CAPTURE_SECURITY_HEADERS,
+    )
+
+
+async def capture_upload_clip(request: Request):
+    session = _capture_session_for_request(request)
+
+    if session is None:
+        return _capture_error(
+            "This link is invalid or has expired.",
+            404,
+        )
+
+    blocker = _capture_clip_blocker(session)
+    if blocker is not None:
+        return blocker
+
+    # Same single-upload lock as photos: one upload (photo or
+    # clip) at a time, concurrent uploads get 503.
+    if _capture_upload_lock.locked():
+        return _capture_error(
+            "Another upload is already in progress. "
+            "Please retry in a few seconds.",
+            503,
+        )
+
+    await _capture_upload_lock.acquire()
+
+    try:
+        return await _capture_upload_clip_inner(request)
+    finally:
+        _capture_upload_lock.release()
+
+
 class BearerAuth:
     def __init__(self, app, token: str):
         self.app = app
@@ -1017,6 +1555,7 @@ class BearerAuth:
                 (method == "GET" and path == "/capture")
                 or (method == "POST" and path == "/capture/validate")
                 or (method == "POST" and path == "/capture/upload")
+                or (method == "POST" and path == "/capture/upload-clip")
             )
 
             if not is_public_health and not is_capture_request:
@@ -1086,6 +1625,13 @@ def main():
         Route(
             "/capture/upload",
             capture_upload,
+            methods=["POST"],
+        )
+    )
+    app.routes.append(
+        Route(
+            "/capture/upload-clip",
+            capture_upload_clip,
             methods=["POST"],
         )
     )
