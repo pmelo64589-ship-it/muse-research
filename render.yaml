@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: muse-research-starter
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MUSE_MCP_TOKEN
+        sync: false
