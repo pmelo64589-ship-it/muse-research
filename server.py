@@ -11,7 +11,15 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 
-mcp = FastMCP("Muse Research")
+mcp = FastMCP(
+    "Muse Research",
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[
+            "muse-research.onrender.com",
+            "muse-research.onrender.com:*",
+        ],
+    ),
+)
 
 @mcp.tool()
 async def search_web(query: str) -> dict:
