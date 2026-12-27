@@ -38,7 +38,6 @@ async def search_web(query: str) -> dict:
                 region="us-en",
                 safesearch="moderate",
                 max_results=5,
-                
             )
         )
 
@@ -50,11 +49,14 @@ async def search_web(query: str) -> dict:
                     "url": item.get("href", ""),
                     "snippet": item.get("body", ""),
                 }
-                for item in results[:5]
+                for item in (results or [])[:5]
             ],
         }
-    except Exception:
-        raise RuntimeError("DuckDuckGo search failed. Please try again.")
+
+    except Exception as e:
+        raise RuntimeError(
+            f"Search error: {type(e).__name__}: {e}"
+        )
 
 
 @mcp.tool()
@@ -118,3 +120,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
