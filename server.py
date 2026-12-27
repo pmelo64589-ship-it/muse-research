@@ -1,7 +1,8 @@
+
 import asyncio
 import hmac
-import json
 import os
+import uvicorn
 
 from ddgs import DDGS
 from mcp.server.fastmcp import FastMCP
@@ -21,6 +22,7 @@ mcp = FastMCP(
     ),
 )
 
+
 @mcp.tool()
 async def search_web(query: str) -> dict:
     """Search DuckDuckGo and return up to five public web results."""
@@ -39,6 +41,7 @@ async def search_web(query: str) -> dict:
                 backend="duckduckgo",
             )
         )
+
         return {
             "query": query,
             "results": [
@@ -100,16 +103,11 @@ def main():
     token = os.environ.get("MUSE_MCP_TOKEN", "")
 
     if len(token) < 32:
-        raise RuntimeError("MUSE_MCP_TOKEN must be at least 32 characters.")
+        raise RuntimeError(
+            "MUSE_MCP_TOKEN must be at least 32 characters."
+        )
 
-    app = mcp.streamable_http_app(
-    transport_security=TransportSecuritySettings(
-        allowed_hosts=[
-            "muse-research.onrender.com",
-            "muse-research.onrender.com:*",
-        ],
-    ),
-)
+    app = mcp.streamable_http_app()
     app.routes.append(Route("/health", health, methods=["GET"]))
 
     protected_app = BearerAuth(app, token)
