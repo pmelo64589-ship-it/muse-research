@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import uvicorn
 from ddgs import DDGS
@@ -46,10 +46,12 @@ def _validated_public_base_url() -> str:
 
 PUBLIC_BASE_URL = _validated_public_base_url()
 
-CAPTURE_REQUEST_TTL_SECONDS = 5 * 60
+CAPTURE_SESSION_TTL_SECONDS = 15 * 60
 CAPTURE_IMAGE_TTL_SECONDS = 10 * 60
 CAPTURE_CLEANUP_INTERVAL_SECONDS = 30
 MAX_ACTIVE_CAPTURE_SESSIONS = 3
+MAX_PHOTOS_PER_SESSION = 10
+MAX_QUEUED_IMAGES_PER_SESSION = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 12000
 MAX_IMAGE_PIXELS = 40_000_000
@@ -63,7 +65,6 @@ CAPTURE_SECURITY_HEADERS = {
         "default-src 'none'; "
         "script-src 'unsafe-inline'; "
         "style-src 'unsafe-inline'; "
-        "img-src blob:; "
         "connect-src 'self'; "
         "base-uri 'none'; "
         "form-action 'none'; "
@@ -76,12 +77,18 @@ CAPTURE_SECURITY_HEADERS = {
 
 
 @dataclass
+class QueuedImage:
+    data: bytes
+    image_format: str
+    expires_at: float
+
+
+@dataclass
 class CaptureSession:
     token_hash: bytes
-    request_expires_at: float
-    image: bytes | None = None
-    image_format: str | None = None
-    image_expires_at: float | None = None
+    session_expires_at: float
+    photos_sent: int = 0
+    queue: list[QueuedImage] = field(default_factory=list)
 
 
 _capture_sessions: dict[str, CaptureSession] = {}
@@ -97,13 +104,15 @@ def _cleanup_capture_sessions_locked(now: float) -> None:
     expired_ids = []
 
     for capture_id, session in _capture_sessions.items():
-        if session.image is None and now >= session.request_expires_at:
-            expired_ids.append(capture_id)
-        elif (
-            session.image is not None
-            and session.image_expires_at is not None
-            and now >= session.image_expires_at
-        ):
+        # Each queued image expires on its own 10-minute clock.
+        session.queue = [
+            image for image in session.queue if now < image.expires_at
+        ]
+
+        # The session stops accepting uploads 15 minutes after
+        # creation, but already-queued images stay retrievable
+        # until they expire or are retrieved.
+        if now >= session.session_expires_at and not session.queue:
             expired_ids.append(capture_id)
 
     for capture_id in expired_ids:
@@ -304,11 +313,12 @@ def research_health() -> dict:
 @mcp.tool()
 def request_phone_photo() -> dict:
     """
-    Create a one-time phone-camera capture request.
+    Create a phone-camera capture session link.
 
-    The returned link must be opened by the user. The camera does not open
-    until the user taps Open Camera on the capture page and grants any
-    permission Android or the browser requests.
+    The link stays usable for up to 10 photos over 15 minutes. The
+    camera does not open until the user taps Open Camera on the
+    capture page and grants any permission Android or the browser
+    requests; each picture sends automatically after it is taken.
     """
     now = time.time()
     capture_id = secrets.token_urlsafe(18)
@@ -330,7 +340,7 @@ def request_phone_photo() -> dict:
             token_hash=hashlib.sha256(
                 capture_token.encode("utf-8")
             ).digest(),
-            request_expires_at=now + CAPTURE_REQUEST_TTL_SECONDS,
+            session_expires_at=now + CAPTURE_SESSION_TTL_SECONDS,
         )
 
     return {
@@ -338,17 +348,19 @@ def request_phone_photo() -> dict:
         # The token is in the fragment, so browsers do not send it
         # to the server when loading the capture page.
         "capture_url": f"{PUBLIC_BASE_URL}/capture#{capture_token}",
-        "expires_in_seconds": CAPTURE_REQUEST_TTL_SECONDS,
+        "expires_in_seconds": CAPTURE_SESSION_TTL_SECONDS,
+        "max_photos": MAX_PHOTOS_PER_SESSION,
         "instructions": (
-            "Open the capture link on your phone, tap Open Camera, "
-            "take the picture, preview it, and tap Send to Muse."
+            "Open the capture link on your phone and tap Open Camera. "
+            "Each picture sends to Muse automatically after you take "
+            "it. The link works for up to 10 photos for 15 minutes."
         ),
     }
 
 
 @mcp.tool()
 def phone_photo_status(capture_id: str) -> dict:
-    """Check whether a requested phone photo is waiting or ready."""
+    """Check how many phone photos are queued for retrieval."""
     if not CAPTURE_ID_RE.fullmatch(capture_id):
         raise ValueError("Invalid capture_id.")
 
@@ -362,25 +374,24 @@ def phone_photo_status(capture_id: str) -> dict:
             return {
                 "capture_id": capture_id,
                 "status": "expired_or_not_found",
-            }
-
-        if session.image is None:
-            return {
-                "capture_id": capture_id,
-                "status": "waiting_for_photo",
-                "expires_in_seconds": max(
-                    0,
-                    int(session.request_expires_at - now),
-                ),
+                "queued": 0,
             }
 
         return {
             "capture_id": capture_id,
-            "status": "ready",
-            "image_format": session.image_format,
-            "expires_in_seconds": max(
-                0,
-                int((session.image_expires_at or now) - now),
+            "status": "ready" if session.queue else "waiting_for_photo",
+            "queued": len(session.queue),
+            "photos_sent": session.photos_sent,
+            "photos_remaining": max(
+                0, MAX_PHOTOS_PER_SESSION - session.photos_sent
+            ),
+            "session_expires_in_seconds": max(
+                0, int(session.session_expires_at - now)
+            ),
+            "oldest_image_expires_in_seconds": (
+                max(0, int(session.queue[0].expires_at - now))
+                if session.queue
+                else None
             ),
         }
 
@@ -388,11 +399,12 @@ def phone_photo_status(capture_id: str) -> dict:
 @mcp.tool()
 def get_phone_photo(capture_id: str) -> Image:
     """
-    Retrieve a phone photo once for analysis.
+    Retrieve the oldest queued phone photo for analysis.
 
     The server deletes its in-memory copy after verifying that FastMCP
     can convert it to MCP image content. The photo is not stored
-    permanently.
+    permanently. Other queued photos and the session remain until
+    they expire or are retrieved.
     """
     if not CAPTURE_ID_RE.fullmatch(capture_id):
         raise ValueError("Invalid capture_id.")
@@ -404,14 +416,15 @@ def get_phone_photo(capture_id: str) -> Image:
         session = _capture_sessions.get(capture_id)
 
         if session is None:
-            raise ValueError("Capture request expired or was not found.")
+            raise ValueError("Capture session expired or was not found.")
 
-        if session.image is None or session.image_format is None:
-            raise ValueError("The phone photo has not been sent yet.")
+        if not session.queue:
+            raise ValueError("No phone photo is waiting yet.")
 
+        queued = session.queue[0]
         image = Image(
-            data=session.image,
-            format=session.image_format,
+            data=queued.data,
+            format=queued.image_format,
         )
 
         # Verified with MCP SDK 1.30.0, the newest version allowed
@@ -419,7 +432,8 @@ def get_phone_photo(capture_id: str) -> Image:
         # the only server copy.
         image.to_image_content()
 
-        del _capture_sessions[capture_id]
+        session.queue.pop(0)
+        _cleanup_capture_sessions_locked(now)
 
     return image
 
@@ -432,7 +446,7 @@ CAPTURE_PAGE = """<!doctype html>
     name="viewport"
     content="width=device-width, initial-scale=1, viewport-fit=cover"
   >
-  <title>Send a photo to Muse</title>
+  <title>Send photos to Muse</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -496,29 +510,12 @@ CAPTURE_PAGE = """<!doctype html>
     }
 
     #openCamera,
-    #sendPhoto {
+    #retrySend {
       background: Highlight;
       color: HighlightText;
     }
 
-    #retakePhoto {
-      background: ButtonFace;
-      color: ButtonText;
-      border: 1px solid GrayText;
-    }
-
-    #preview {
-      display: block;
-      width: 100%;
-      max-height: 62vh;
-      margin: 18px 0;
-      border-radius: 16px;
-      object-fit: contain;
-      background: #000;
-    }
-
-    #preview[hidden],
-    #retakePhoto[hidden],
+    #retrySend[hidden],
     #photoInput {
       display: none;
     }
@@ -531,12 +528,14 @@ CAPTURE_PAGE = """<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Send a photo to Muse</h1>
+    <h1>Send photos to Muse</h1>
 
     <p class="privacy">
       Your camera will open only after you tap
-      <strong>Open Camera</strong>. Nothing is sent until you preview
-      the picture and tap <strong>Send to Muse</strong>.
+      <strong>Open Camera</strong>. Each picture sends to Muse
+      automatically right after you take it &mdash; there is no
+      preview step. This link works for up to 10 photos for
+      15 minutes.
     </p>
 
     <input
@@ -550,18 +549,8 @@ CAPTURE_PAGE = """<!doctype html>
       Open Camera
     </button>
 
-    <img
-      id="preview"
-      alt="Preview of the picture you selected"
-      hidden
-    >
-
-    <button id="retakePhoto" type="button" hidden>
-      Retake Picture
-    </button>
-
-    <button id="sendPhoto" type="button" disabled>
-      Send to Muse
+    <button id="retrySend" type="button" hidden>
+      Retry Sending
     </button>
 
     <p id="status" role="status" aria-live="polite">
@@ -571,9 +560,7 @@ CAPTURE_PAGE = """<!doctype html>
   <script>
     const photoInput = document.getElementById("photoInput");
     const openCameraButton = document.getElementById("openCamera");
-    const retakeButton = document.getElementById("retakePhoto");
-    const sendButton = document.getElementById("sendPhoto");
-    const preview = document.getElementById("preview");
+    const retryButton = document.getElementById("retrySend");
     const status = document.getElementById("status");
 
     const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -585,8 +572,8 @@ CAPTURE_PAGE = """<!doctype html>
     const captureToken = window.location.hash.slice(1);
     history.replaceState(null, "", window.location.pathname);
 
-    let uploadBlob = null;
-    let previewUrl = null;
+    let pendingBlob = null;
+    let sending = false;
 
     function setStatus(message) {
       status.textContent = message;
@@ -614,7 +601,7 @@ CAPTURE_PAGE = """<!doctype html>
         setStatus("Photo link ready. Tap Open Camera when you are ready.");
       } catch (error) {
         setStatus(
-          "This photo link is invalid, expired, or already used. " +
+          "This photo link is invalid or expired. " +
           "Ask Muse for a new link."
         );
       }
@@ -670,12 +657,66 @@ CAPTURE_PAGE = """<!doctype html>
       }
     }
 
+    async function sendPending() {
+      if (!pendingBlob || sending) {
+        return;
+      }
+
+      sending = true;
+      openCameraButton.disabled = true;
+      retryButton.hidden = true;
+      setStatus("Sending picture securely...");
+
+      try {
+        const response = await fetch("/capture/upload", {
+          method: "POST",
+          headers: {
+            "Content-Type": pendingBlob.type || "image/jpeg",
+            "X-Capture-Token": captureToken
+          },
+          body: pendingBlob
+        });
+
+        const result = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(result.error || "Upload failed");
+        }
+
+        pendingBlob = null;
+
+        if (result.photos_remaining > 0) {
+          openCameraButton.textContent = "Take Another Photo";
+          openCameraButton.disabled = false;
+          setStatus(
+            "Sent \u2713 (" + result.photos_sent + " of 10). " +
+            "Tap Take Another Photo for another, or return to Muse."
+          );
+        } else {
+          openCameraButton.hidden = true;
+          setStatus(
+            "Sent \u2713. That was the last photo for this link. " +
+            "Return to Muse."
+          );
+        }
+      } catch (error) {
+        retryButton.hidden = false;
+        openCameraButton.disabled = false;
+        setStatus(
+          "The picture could not be sent: " + error.message +
+          " Tap Retry Sending to try again."
+        );
+      } finally {
+        sending = false;
+      }
+    }
+
     openCameraButton.addEventListener("click", () => {
       photoInput.click();
     });
 
-    retakeButton.addEventListener("click", () => {
-      photoInput.click();
+    retryButton.addEventListener("click", () => {
+      sendPending();
     });
 
     photoInput.addEventListener("change", async () => {
@@ -685,89 +726,33 @@ CAPTURE_PAGE = """<!doctype html>
         return;
       }
 
-      uploadBlob = null;
-      sendButton.disabled = true;
+      openCameraButton.disabled = true;
+      retryButton.hidden = true;
       setStatus("Preparing picture...");
 
       try {
         const prepared = await prepareImage(file);
 
         if (prepared.size > MAX_IMAGE_BYTES) {
+          openCameraButton.disabled = false;
           setStatus(
-            "That picture is too large. Please retake it or choose " +
-            "a smaller image."
+            "That picture is too large. Please take another."
           );
           return;
         }
 
-        uploadBlob = prepared;
-
-        if (previewUrl) {
-          URL.revokeObjectURL(previewUrl);
-        }
-
-        previewUrl = URL.createObjectURL(uploadBlob);
-        preview.src = previewUrl;
-        preview.hidden = false;
-        retakeButton.hidden = false;
-        sendButton.disabled = false;
-
-        setStatus(
-          "Preview ready. Nothing has been sent yet. " +
-          "Tap Send to Muse when you are ready."
-        );
+        // Auto-send: no preview or Send tap. The user already
+        // chose to open the camera and take this picture.
+        pendingBlob = prepared;
+        await sendPending();
       } catch (error) {
+        openCameraButton.disabled = false;
         setStatus(
           "The picture could not be prepared safely. " +
-          "Please retake it and try again."
+          "Please take another and try again."
         );
       } finally {
         photoInput.value = "";
-      }
-    });
-
-    sendButton.addEventListener("click", async () => {
-      if (!uploadBlob) {
-        return;
-      }
-
-      sendButton.disabled = true;
-      openCameraButton.disabled = true;
-      retakeButton.disabled = true;
-      setStatus("Sending picture securely...");
-
-      try {
-        const response = await fetch("/capture/upload", {
-          method: "POST",
-          headers: {
-            "Content-Type": uploadBlob.type || "image/jpeg",
-            "X-Capture-Token": captureToken
-          },
-          body: uploadBlob
-        });
-
-        if (!response.ok) {
-          throw new Error("Upload failed");
-        }
-
-        uploadBlob = null;
-        openCameraButton.hidden = true;
-        retakeButton.hidden = true;
-        sendButton.hidden = true;
-
-        setStatus(
-          "Picture sent. You can return to Muse and ask it " +
-          "to analyze the photo."
-        );
-      } catch (error) {
-        openCameraButton.disabled = false;
-        retakeButton.disabled = false;
-        sendButton.disabled = false;
-
-        setStatus(
-          "The picture could not be sent. Check your connection " +
-          "and try again before this link expires."
-        );
       }
     });
 
@@ -815,6 +800,33 @@ async def capture_page(request: Request):
     )
 
 
+def _capture_upload_blocker(
+    session: CaptureSession,
+) -> JSONResponse | None:
+    """Return an error response if this session cannot take a photo."""
+    if time.time() >= session.session_expires_at:
+        return _capture_error(
+            "This photo link has expired. Ask Muse for a new link.",
+            410,
+        )
+
+    if session.photos_sent >= MAX_PHOTOS_PER_SESSION:
+        return _capture_error(
+            "This link has reached its 10-photo limit. "
+            "Ask Muse for a new link.",
+            410,
+        )
+
+    if len(session.queue) >= MAX_QUEUED_IMAGES_PER_SESSION:
+        return _capture_error(
+            "Muse has not picked up the last photos yet. "
+            "Wait a moment and try again.",
+            409,
+        )
+
+    return None
+
+
 async def capture_validate(request: Request):
     session = _capture_session_for_request(request)
 
@@ -824,14 +836,18 @@ async def capture_validate(request: Request):
             404,
         )
 
-    if session.image is not None:
-        return _capture_error(
-            "A photo has already been sent for this request.",
-            410,
-        )
+    blocker = _capture_upload_blocker(session)
+    if blocker is not None:
+        return blocker
 
     return JSONResponse(
-        {"status": "ready"},
+        {
+            "status": "ready",
+            "photos_sent": session.photos_sent,
+            "photos_remaining": (
+                MAX_PHOTOS_PER_SESSION - session.photos_sent
+            ),
+        },
         headers=CAPTURE_SECURITY_HEADERS,
     )
 
@@ -847,11 +863,9 @@ async def _capture_upload_inner(request: Request):
             404,
         )
 
-    if session.image is not None:
-        return _capture_error(
-            "A photo has already been sent for this request.",
-            409,
-        )
+    blocker = _capture_upload_blocker(session)
+    if blocker is not None:
+        return blocker
 
     content_length = request.headers.get("content-length")
 
@@ -914,19 +928,27 @@ async def _capture_upload_inner(request: Request):
                 404,
             )
 
-        if session.image is not None:
-            return _capture_error(
-                "A photo has already been sent for this request.",
-                409,
-            )
+        blocker = _capture_upload_blocker(session)
+        if blocker is not None:
+            return blocker
 
-        session.image = image_data
-        session.image_format = image_format
-        session.image_expires_at = now + CAPTURE_IMAGE_TTL_SECONDS
+        session.queue.append(
+            QueuedImage(
+                data=image_data,
+                image_format=image_format,
+                expires_at=now + CAPTURE_IMAGE_TTL_SECONDS,
+            )
+        )
+        session.photos_sent += 1
+        photos_sent = session.photos_sent
 
     return JSONResponse(
         {
             "status": "received",
+            "photos_sent": photos_sent,
+            "photos_remaining": (
+                MAX_PHOTOS_PER_SESSION - photos_sent
+            ),
             "message": (
                 "Photo received. It will be deleted after Muse "
                 "retrieves it or when it expires."
@@ -937,7 +959,7 @@ async def _capture_upload_inner(request: Request):
 
 
 async def capture_upload(request: Request):
-    # Validate the one-time token before considering the upload slot.
+    # Validate the session token before considering the upload slot.
     session = _capture_session_for_request(request)
 
     if session is None:
@@ -946,11 +968,9 @@ async def capture_upload(request: Request):
             404,
         )
 
-    if session.image is not None:
-        return _capture_error(
-            "A photo has already been sent for this request.",
-            409,
-        )
+    blocker = _capture_upload_blocker(session)
+    if blocker is not None:
+        return blocker
 
     # Reject instead of queueing so concurrent uploads cannot pile up
     # request bodies or decoded images in memory. When the lock is
@@ -985,7 +1005,8 @@ class BearerAuth:
             # /health remains public for Render.
             # The capture page itself contains no secret. Its
             # validation and upload endpoints require the random,
-            # single-use, short-lived capture token. Every other
+            # short-lived capture session token (multi-photo, but
+            # capped at 10 photos and 15 minutes). Every other
             # path, including /mcp, requires bearer authentication.
             is_public_health = (
                 scope["type"] == "http"
