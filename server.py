@@ -102,7 +102,14 @@ def main():
     if len(token) < 32:
         raise RuntimeError("MUSE_MCP_TOKEN must be at least 32 characters.")
 
-    app = mcp.streamable_http_app()
+    app = mcp.streamable_http_app(
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[
+            "muse-research.onrender.com",
+            "muse-research.onrender.com:*",
+        ],
+    ),
+)
     app.routes.append(Route("/health", health, methods=["GET"]))
 
     protected_app = BearerAuth(app, token)
