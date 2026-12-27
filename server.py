@@ -1,7 +1,9 @@
+import asyncio
 import hmac
 import json
 import os
 
+from ddgs import DDGS
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -12,12 +14,45 @@ mcp = FastMCP("Muse Research")
 
 
 @mcp.tool()
+async def search_web(query: str) -> dict:
+    """Search DuckDuckGo and return up to five public web results."""
+    query = query.strip()
+
+    if not query or len(query) > 400:
+        raise ValueError("Query must be between 1 and 400 characters.")
+
+    try:
+        results = await asyncio.to_thread(
+            lambda: DDGS(timeout=8).text(
+                query,
+                region="us-en",
+                safesearch="moderate",
+                max_results=5,
+                backend="duckduckgo",
+            )
+        )
+        return {
+            "query": query,
+            "results": [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("href", ""),
+                    "snippet": item.get("body", ""),
+                }
+                for item in results[:5]
+            ],
+        }
+    except Exception:
+        raise RuntimeError("DuckDuckGo search failed. Please try again.")
+
+
+@mcp.tool()
 def research_health() -> dict:
-    """Return basic service status. This starter has no web or Tor access."""
+    """Return basic service status."""
     return {
         "service": "Muse Research",
-        "status": "starter",
-        "research_tools_enabled": False,
+        "status": "online",
+        "research_tools_enabled": True,
         "tor_enabled": False,
     }
 
@@ -26,13 +61,12 @@ async def health(request: Request):
     return JSONResponse({
         "service": "Muse Research",
         "status": "online",
-        "research_tools_enabled": False,
+        "research_tools_enabled": True,
         "tor_enabled": False,
     })
 
 
 class BearerAuth:
-    """Protect every HTTP route except the simple health check."""
     def __init__(self, app, token: str):
         self.app = app
         self.token = token.encode("utf-8")
@@ -42,26 +76,27 @@ class BearerAuth:
             headers = dict(scope.get("headers", []))
             supplied = headers.get(b"authorization", b"")
             expected = b"Bearer " + self.token
+
             if not hmac.compare_digest(supplied, expected):
-                body = json.dumps({"error": "Unauthorized"}).encode("utf-8")
                 response = JSONResponse(
                     {"error": "Unauthorized"},
                     status_code=401,
                 )
                 await response(scope, receive, send)
                 return
+
         await self.app(scope, receive, send)
 
 
 def main():
     token = os.environ.get("MUSE_MCP_TOKEN", "")
+
     if len(token) < 32:
-        raise RuntimeError(
-            "Set MUSE_MCP_TOKEN to a randomly generated secret of at least 32 characters."
-        )
+        raise RuntimeError("MUSE_MCP_TOKEN must be at least 32 characters.")
 
     app = mcp.streamable_http_app()
     app.routes.append(Route("/health", health, methods=["GET"]))
+
     protected_app = BearerAuth(app, token)
 
     port = int(os.environ.get("PORT", "10000"))
