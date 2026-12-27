@@ -63,6 +63,18 @@ MAX_CLIP_BYTES = 16 * 1024 * 1024
 # Enforced by the capture page (auto-stop). The server cannot verify
 # duration without ffprobe; see v3-design.md for that tradeoff.
 MAX_CLIP_SECONDS = 15
+# Call companion (v4): the page sends a still every 4 seconds while
+# the user has companion mode running during a voice call. Frames
+# are capped separately from photos, only the latest few are kept,
+# and they expire quickly so Muse never reacts to a stale frame.
+CAPTURE_FRAME_TTL_SECONDS = 2 * 60
+MAX_FRAMES_PER_SESSION = 200
+MAX_QUEUED_FRAMES_PER_SESSION = 3
+MAX_FRAME_BYTES = 1 * 1024 * 1024
+COMPANION_FRAME_INTERVAL_SECONDS = 4
+# Companion counts as active if a frame arrived this recently
+# (about three missed intervals of slack for upload jitter).
+COMPANION_ACTIVE_WINDOW_SECONDS = 12
 
 CAPTURE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -95,6 +107,9 @@ class QueuedImage:
     data: bytes
     image_format: str
     expires_at: float
+    # "photo" (user took it) or "frame" (companion snapshot).
+    kind: str = "photo"
+    queued_at: float = 0.0
 
 
 @dataclass
@@ -112,6 +127,9 @@ class CaptureSession:
     queue: list[QueuedImage] = field(default_factory=list)
     clips_sent: int = 0
     clip_queue: list[QueuedClip] = field(default_factory=list)
+    frames_sent: int = 0
+    frame_queue: list[QueuedImage] = field(default_factory=list)
+    companion_last_frame_at: float | None = None
 
 
 _capture_sessions: dict[str, CaptureSession] = {}
@@ -134,11 +152,20 @@ def _cleanup_capture_sessions_locked(now: float) -> None:
         session.clip_queue = [
             clip for clip in session.clip_queue if now < clip.expires_at
         ]
+        session.frame_queue = [
+            frame for frame in session.frame_queue
+            if now < frame.expires_at
+        ]
 
         # The session stops accepting uploads 15 minutes after
         # creation, but already-queued images stay retrievable
         # until they expire or are retrieved.
-        if now >= session.session_expires_at and not session.queue and not session.clip_queue:
+        if (
+            now >= session.session_expires_at
+            and not session.queue
+            and not session.clip_queue
+            and not session.frame_queue
+        ):
             expired_ids.append(capture_id)
 
     for capture_id in expired_ids:
@@ -368,11 +395,13 @@ def request_phone_photo() -> dict:
     """
     Create a phone-camera capture session link.
 
-    The link stays usable for up to 10 photos and 5 short video
-    clips (15 seconds each) over 15 minutes. The camera does not
-    open until the user taps Open Camera or Record Clip on the
-    capture page and grants any permission Android or the browser
-    requests; each picture/clip sends automatically afterward.
+    The link stays usable for up to 10 photos, 5 short video
+    clips (15 seconds each), and one call-companion run (a still
+    every 4 seconds, up to 200 frames) over 15 minutes. The camera
+    does not open until the user taps Open Camera, Record Clip, or
+    Start Companion on the capture page and grants any permission
+    Android or the browser requests; each picture/clip/frame then
+    sends automatically. Companion sends no audio.
     """
     now = time.time()
     capture_id = secrets.token_urlsafe(18)
@@ -406,11 +435,16 @@ def request_phone_photo() -> dict:
         "max_photos": MAX_PHOTOS_PER_SESSION,
         "max_clips": MAX_CLIPS_PER_SESSION,
         "max_clip_seconds": MAX_CLIP_SECONDS,
+        "max_frames": MAX_FRAMES_PER_SESSION,
+        "companion_frame_interval_seconds": (
+            COMPANION_FRAME_INTERVAL_SECONDS
+        ),
         "instructions": (
             "Open the capture link on your phone. Tap Open Camera "
-            "for a photo, or Record Clip for a video up to 15 "
-            "seconds. Each sends to Muse automatically. The link "
-            "works for up to 10 photos and 5 clips for 15 minutes."
+            "for a photo, Record Clip for a video up to 15 seconds, "
+            "or Start Companion during a voice call to send Muse a "
+            "still every 4 seconds until you tap Stop. Each sends "
+            "automatically. The link works for 15 minutes."
         ),
     }
 
@@ -433,17 +467,58 @@ def phone_photo_status(capture_id: str) -> dict:
                 "status": "expired_or_not_found",
                 "queued": 0,
                 "queued_clips": 0,
+                "queued_frames": 0,
+                "companion_active": False,
+                "frames_sent": 0,
             }
+
+        # get_phone_photo returns the oldest of photo/frame; the
+        # Image content type cannot carry a kind field, so status
+        # reports which kind is next without breaking v3 clients.
+        next_kind = None
+        candidates = []
+        if session.queue:
+            candidates.append((session.queue[0].queued_at, "photo"))
+        if session.frame_queue:
+            candidates.append(
+                (session.frame_queue[0].queued_at, "frame")
+            )
+        if candidates:
+            next_kind = min(candidates)[1]
+
+        companion_active = (
+            session.companion_last_frame_at is not None
+            and now - session.companion_last_frame_at
+            <= COMPANION_ACTIVE_WINDOW_SECONDS
+            and now < session.session_expires_at
+        )
 
         return {
             "capture_id": capture_id,
             "status": (
                 "ready"
-                if session.queue or session.clip_queue
+                if session.queue
+                or session.clip_queue
+                or session.frame_queue
                 else "waiting_for_photo"
             ),
             "queued": len(session.queue),
             "queued_clips": len(session.clip_queue),
+            "queued_frames": len(session.frame_queue),
+            "next_queued_kind": next_kind,
+            "companion_active": companion_active,
+            "frames_sent": session.frames_sent,
+            "frames_remaining": max(
+                0, MAX_FRAMES_PER_SESSION - session.frames_sent
+            ),
+            "companion_last_frame_seconds_ago": (
+                max(
+                    0,
+                    int(now - session.companion_last_frame_at),
+                )
+                if session.companion_last_frame_at is not None
+                else None
+            ),
             "photos_sent": session.photos_sent,
             "photos_remaining": max(
                 0, MAX_PHOTOS_PER_SESSION - session.photos_sent
@@ -465,18 +540,28 @@ def phone_photo_status(capture_id: str) -> dict:
                 if session.clip_queue
                 else None
             ),
+            "oldest_frame_expires_in_seconds": (
+                max(
+                    0,
+                    int(session.frame_queue[0].expires_at - now),
+                )
+                if session.frame_queue
+                else None
+            ),
         }
 
 
 @mcp.tool()
 def get_phone_photo(capture_id: str) -> Image:
     """
-    Retrieve the oldest queued phone photo for analysis.
+    Retrieve the oldest queued phone photo or companion frame.
 
-    The server deletes its in-memory copy after verifying that FastMCP
-    can convert it to MCP image content. The photo is not stored
-    permanently. Other queued photos and the session remain until
-    they expire or are retrieved.
+    Companion frames (v4) share this tool so no new allowlist entry
+    is needed; check phone_photo_status.next_queued_kind first if
+    the distinction matters, since Image content carries no kind
+    field. The server deletes its in-memory copy after verifying
+    that FastMCP can convert it to MCP image content. Nothing is
+    stored permanently.
     """
     if not CAPTURE_ID_RE.fullmatch(capture_id):
         raise ValueError("Invalid capture_id.")
@@ -490,10 +575,22 @@ def get_phone_photo(capture_id: str) -> Image:
         if session is None:
             raise ValueError("Capture session expired or was not found.")
 
-        if not session.queue:
+        if not session.queue and not session.frame_queue:
             raise ValueError("No phone photo is waiting yet.")
 
-        queued = session.queue[0]
+        # Oldest first across deliberate photos and companion
+        # frames, so a photo taken mid-call is not starved by
+        # frames and frames are not starved by photos.
+        if session.frame_queue and (
+            not session.queue
+            or session.frame_queue[0].queued_at
+            < session.queue[0].queued_at
+        ):
+            source_queue = session.frame_queue
+        else:
+            source_queue = session.queue
+
+        queued = source_queue[0]
         image = Image(
             data=queued.data,
             format=queued.image_format,
@@ -504,7 +601,7 @@ def get_phone_photo(capture_id: str) -> Image:
         # the only server copy.
         image.to_image_content()
 
-        session.queue.pop(0)
+        source_queue.pop(0)
         _cleanup_capture_sessions_locked(now)
 
     return image
@@ -634,6 +731,7 @@ CAPTURE_PAGE = """<!doctype html>
 
     #openCamera,
     #recordClip,
+    #startCompanion,
     #retrySend,
     #retryClip {
       background: Highlight;
@@ -643,18 +741,43 @@ CAPTURE_PAGE = """<!doctype html>
     #retrySend[hidden],
     #retryClip[hidden],
     #stopClip[hidden],
+    #stopCompanion[hidden],
     #preview[hidden],
+    #companionPreview[hidden],
+    #companionBar[hidden],
     #recording[hidden],
     #photoInput {
       display: none;
     }
 
-    #stopClip {
+    #stopClip,
+    #stopCompanion {
       background: #b00020;
       color: #fff;
     }
 
-    #preview {
+    #stopCompanion {
+      min-height: 72px;
+      font-size: 1.25rem;
+    }
+
+    /* Persistent companion indicator: stays pinned at the top
+       of the screen for the whole run so it cannot be missed. */
+    #companionBar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      margin: 0 0 14px;
+      padding: 12px 16px;
+      border-radius: 14px;
+      background: #b00020;
+      color: #fff;
+      font-weight: 700;
+      line-height: 1.4;
+    }
+
+    #preview,
+    #companionPreview {
       width: 100%;
       border-radius: 14px;
       background: #000;
@@ -675,14 +798,27 @@ CAPTURE_PAGE = """<!doctype html>
   <main>
     <h1>Send photos and clips to Muse</h1>
 
+    <div id="companionBar" hidden>
+      &#9679; Companion ON &mdash; Muse can see you.
+      <span id="companionElapsed">0:00</span> elapsed,
+      <span id="companionCount">0</span> frames sent.
+      Tap Stop Companion to end it.
+    </div>
+
     <p class="privacy">
       Your camera opens only after you tap
-      <strong>Open Camera</strong> or <strong>Record Clip</strong>.
+      <strong>Open Camera</strong>, <strong>Record Clip</strong>,
+      or <strong>Start Companion</strong>.
       Each picture or clip sends to Muse automatically &mdash;
       there is no preview step. Clips record video and sound for
       up to 15 seconds, stop on their own, and you can stop early.
-      Nothing records in the background. This link works for up
-      to 10 photos and 5 clips for 15 minutes.
+      <strong>Companion</strong> is for voice calls: it keeps your
+      front camera on and sends Muse a still picture every
+      4 seconds until you tap Stop or the link expires. It sends
+      no sound (the call carries that). While it runs, whatever
+      the camera sees goes to Muse, including other people and
+      anything behind you. This link works for up to 10 photos,
+      5 clips, and 200 companion frames for 15 minutes.
     </p>
 
     <input
@@ -718,6 +854,22 @@ CAPTURE_PAGE = """<!doctype html>
       Retry Sending Clip
     </button>
 
+    <button id="startCompanion" type="button" disabled>
+      Start Companion (for voice calls)
+    </button>
+
+    <video
+      id="companionPreview"
+      hidden
+      autoplay
+      muted
+      playsinline
+    ></video>
+
+    <button id="stopCompanion" type="button" hidden>
+      Stop Companion
+    </button>
+
     <p id="status" role="status" aria-live="polite">
       Checking this link...
     </p>
@@ -739,6 +891,7 @@ CAPTURE_PAGE = """<!doctype html>
 
     let pendingBlob = null;
     let sending = false;
+    let sessionSecondsLeft = 15 * 60;
 
     function setStatus(message) {
       status.textContent = message;
@@ -762,11 +915,16 @@ CAPTURE_PAGE = """<!doctype html>
           throw new Error("Invalid capture token");
         }
 
+        const result = await response.json().catch(() => ({}));
+        if (typeof result.session_expires_in_seconds === "number") {
+          sessionSecondsLeft = result.session_expires_in_seconds;
+        }
         openCameraButton.disabled = false;
         recordClipButton.disabled = false;
+        startCompanionButton.disabled = false;
         setStatus(
-          "Link ready. Tap Open Camera for a photo, or " +
-          "Record Clip for a short video."
+          "Link ready. Tap Open Camera for a photo, Record " +
+          "Clip for a short video, or Start Companion on a call."
         );
       } catch (error) {
         setStatus(
@@ -1042,6 +1200,7 @@ CAPTURE_PAGE = """<!doctype html>
 
       recordClipButton.disabled = true;
       openCameraButton.disabled = true;
+      startCompanionButton.disabled = true;
       retryClipButton.hidden = true;
       setStatus("Asking for camera and microphone...");
 
@@ -1137,6 +1296,296 @@ CAPTURE_PAGE = """<!doctype html>
       }
     });
 
+
+    // ---- Call companion (v4) ----
+    // One tap starts it; the front camera stays on (video only,
+    // no audio - the voice call carries sound) and a still is
+    // sent every 4 seconds until Stop, page close, frame limit,
+    // or session expiry. A pinned red indicator, elapsed timer,
+    // frame count, and big Stop button stay on screen throughout.
+    const startCompanionButton =
+      document.getElementById("startCompanion");
+    const stopCompanionButton =
+      document.getElementById("stopCompanion");
+    const companionBar = document.getElementById("companionBar");
+    const companionElapsed =
+      document.getElementById("companionElapsed");
+    const companionCount =
+      document.getElementById("companionCount");
+    const companionPreview =
+      document.getElementById("companionPreview");
+
+    const COMPANION_INTERVAL_MS = 4000;
+    const COMPANION_MAX_DIMENSION = 960;
+    const COMPANION_MAX_FAILURES = 5;
+
+    let companionStream = null;
+    let companionTimer = null;
+    let companionClockTimer = null;
+    let companionStartedAt = 0;
+    let companionFramesSent = 0;
+    let companionSending = false;
+    let companionFailures = 0;
+    let companionLastVideoTime = -1;
+    let companionFrozenTicks = 0;
+    let wakeLock = null;
+
+    function formatElapsed(ms) {
+      const total = Math.floor(ms / 1000);
+      const minutes = Math.floor(total / 60);
+      const seconds = String(total % 60).padStart(2, "0");
+      return minutes + ":" + seconds;
+    }
+
+    function stopCompanion(reason) {
+      if (companionTimer) {
+        clearInterval(companionTimer);
+        companionTimer = null;
+      }
+      if (companionClockTimer) {
+        clearInterval(companionClockTimer);
+        companionClockTimer = null;
+      }
+      if (companionStream) {
+        companionStream.getTracks().forEach((track) => track.stop());
+        companionStream = null;
+      }
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+      companionPreview.srcObject = null;
+      companionPreview.hidden = true;
+      companionBar.hidden = true;
+      stopCompanionButton.hidden = true;
+      startCompanionButton.hidden = false;
+      startCompanionButton.disabled = false;
+      openCameraButton.disabled = false;
+      recordClipButton.disabled = false;
+      setStatus(reason);
+    }
+
+    async function sendCompanionFrame() {
+      // Skip a tick rather than pile up uploads; the next frame
+      // is only 4 seconds away and fresher anyway.
+      if (!companionStream || companionSending) {
+        return;
+      }
+      if (companionPreview.readyState < 2 ||
+          companionPreview.videoWidth === 0) {
+        return;
+      }
+
+      // If the browser froze the video (tab hidden, app
+      // switched, screen locked), currentTime stops advancing.
+      // Do not send the same frozen frame over and over.
+      if (companionPreview.currentTime ===
+          companionLastVideoTime) {
+        companionFrozenTicks += 1;
+        if (companionFrozenTicks === 3) {
+          setStatus(
+            "Companion is on but the camera picture looks " +
+            "paused (page hidden or screen locked?). Frames " +
+            "resume when this page is visible again."
+          );
+        }
+        return;
+      }
+      companionFrozenTicks = 0;
+      companionLastVideoTime = companionPreview.currentTime;
+
+      const scale = Math.min(
+        1,
+        COMPANION_MAX_DIMENSION /
+          Math.max(
+            companionPreview.videoWidth,
+            companionPreview.videoHeight
+          )
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(
+        1, Math.round(companionPreview.videoWidth * scale)
+      );
+      canvas.height = Math.max(
+        1, Math.round(companionPreview.videoHeight * scale)
+      );
+      const context = canvas.getContext("2d");
+      if (!context) {
+        return;
+      }
+      context.drawImage(
+        companionPreview, 0, 0, canvas.width, canvas.height
+      );
+
+      // Canvas JPEG has no EXIF/GPS by construction.
+      const blob = await new Promise((resolve) => {
+        canvas.toBlob(resolve, "image/jpeg", 0.7);
+      });
+      if (!blob) {
+        return;
+      }
+
+      companionSending = true;
+      try {
+        const response = await fetch("/capture/upload", {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            "X-Capture-Token": captureToken,
+            "X-Capture-Kind": "frame"
+          },
+          body: blob
+        });
+        const result = await response.json().catch(() => ({}));
+        if (response.status === 410) {
+          stopCompanion(
+            "Companion stopped: " +
+            (result.error || "this link has expired.")
+          );
+          return;
+        }
+        if (!response.ok) {
+          // 503 (another upload busy) and transient errors just
+          // drop this frame; only repeated failure stops the run.
+          throw new Error(result.error || "Upload failed");
+        }
+        companionFailures = 0;
+        companionFramesSent = result.frames_sent;
+        companionCount.textContent = String(companionFramesSent);
+      } catch (error) {
+        companionFailures += 1;
+        if (companionFailures >= COMPANION_MAX_FAILURES) {
+          stopCompanion(
+            "Companion stopped: frames could not be sent (" +
+            error.message + ")."
+          );
+        }
+      } finally {
+        companionSending = false;
+      }
+    }
+
+    async function startCompanion() {
+      if (!navigator.mediaDevices ||
+          !navigator.mediaDevices.getUserMedia) {
+        setStatus(
+          "Camera is not supported in this browser. " +
+          "Photos still work."
+        );
+        return;
+      }
+
+      startCompanionButton.disabled = true;
+      openCameraButton.disabled = true;
+      recordClipButton.disabled = true;
+      setStatus("Asking for camera...");
+
+      try {
+        // Video only: the voice call carries audio, and asking
+        // for the microphone here could fight the call for it.
+        companionStream =
+          await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: "user",
+              width: { ideal: 1280, max: 1280 },
+              height: { ideal: 720, max: 720 }
+            },
+            audio: false
+          });
+      } catch (error) {
+        startCompanionButton.disabled = false;
+        openCameraButton.disabled = false;
+        recordClipButton.disabled = false;
+        setStatus(
+          "Camera permission was not granted, so companion " +
+          "did not start."
+        );
+        return;
+      }
+
+      // Best effort: keep the screen awake so frames keep
+      // flowing during the call. Failure is not fatal.
+      if (navigator.wakeLock) {
+        try {
+          wakeLock = await navigator.wakeLock.request("screen");
+        } catch (error) {
+          wakeLock = null;
+        }
+      }
+
+      companionPreview.srcObject = companionStream;
+      companionPreview.hidden = false;
+      companionBar.hidden = false;
+      stopCompanionButton.hidden = false;
+      startCompanionButton.hidden = true;
+      companionStartedAt = Date.now();
+      companionFramesSent = 0;
+      companionFailures = 0;
+      companionFrozenTicks = 0;
+      companionLastVideoTime = -1;
+      companionCount.textContent = "0";
+      companionElapsed.textContent = "0:00";
+      setStatus(
+        "Companion on. Muse gets a still every 4 seconds. " +
+        "Tap Stop Companion anytime to end it."
+      );
+
+      companionClockTimer = setInterval(() => {
+        const elapsed = Date.now() - companionStartedAt;
+        companionElapsed.textContent = formatElapsed(elapsed);
+        if (elapsed / 1000 >= sessionSecondsLeft) {
+          stopCompanion(
+            "Companion stopped: this link's 15 minutes are up. " +
+            "Ask Muse for a new link to continue."
+          );
+        }
+      }, 1000);
+
+      sendCompanionFrame();
+      companionTimer = setInterval(
+        sendCompanionFrame, COMPANION_INTERVAL_MS
+      );
+    }
+
+    startCompanionButton.addEventListener(
+      "click", startCompanion
+    );
+    stopCompanionButton.addEventListener("click", () => {
+      stopCompanion(
+        "Companion stopped. Muse no longer sees you. " +
+        companionFramesSent + " frames were sent."
+      );
+    });
+
+    // Closing/navigating away stops the camera tracks. Hiding
+    // the page does NOT stop companion by design (Paul switches
+    // to the Muse app for the call), but Android/Chrome may
+    // pause or freeze the video while hidden - the frozen-frame
+    // check above handles that, and Android shows its own
+    // camera-in-use indicator meanwhile. This needs a real
+    // on-device test; see v4-design.md.
+    window.addEventListener("pagehide", () => {
+      if (companionStream) {
+        companionStream.getTracks().forEach((track) => track.stop());
+        companionStream = null;
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!companionStream) {
+        return;
+      }
+      if (document.hidden) {
+        setStatus(
+          "Companion still on. If the browser pauses the " +
+          "camera while this page is hidden, frames resume " +
+          "when you come back."
+        );
+      } else {
+        companionFrozenTicks = 0;
+        setStatus("Companion on. Muse can see you again.");
+      }
+    });
+
     validateCaptureToken();
   </script>
 </body>
@@ -1183,13 +1632,25 @@ async def capture_page(request: Request):
 
 def _capture_upload_blocker(
     session: CaptureSession,
+    kind: str = "photo",
 ) -> JSONResponse | None:
-    """Return an error response if this session cannot take a photo."""
+    """Return an error if this session cannot take a photo/frame."""
     if time.time() >= session.session_expires_at:
         return _capture_error(
             "This photo link has expired. Ask Muse for a new link.",
             410,
         )
+
+    if kind == "frame":
+        # No queue-full error for frames: the queue keeps only the
+        # latest few and drops older unretrieved frames instead.
+        if session.frames_sent >= MAX_FRAMES_PER_SESSION:
+            return _capture_error(
+                "This link has reached its companion frame limit. "
+                "Ask Muse for a new link.",
+                410,
+            )
+        return None
 
     if session.photos_sent >= MAX_PHOTOS_PER_SESSION:
         return _capture_error(
@@ -1261,12 +1722,34 @@ async def capture_validate(request: Request):
             "clips_remaining": max(
                 0, MAX_CLIPS_PER_SESSION - session.clips_sent
             ),
+            "frames_sent": session.frames_sent,
+            "frames_remaining": max(
+                0, MAX_FRAMES_PER_SESSION - session.frames_sent
+            ),
+            "session_expires_in_seconds": max(
+                0, int(session.session_expires_at - time.time())
+            ),
+            "companion_frame_interval_seconds": (
+                COMPANION_FRAME_INTERVAL_SECONDS
+            ),
         },
         headers=CAPTURE_SECURITY_HEADERS,
     )
 
 
-async def _capture_upload_inner(request: Request):
+def _capture_kind(request: Request) -> str | None:
+    """
+    Companion frames reuse POST /capture/upload with an
+    X-Capture-Kind: frame header instead of adding a new public
+    route: same token check, same single-upload lock, same Pillow
+    validation, one less exact-route bypass to audit. A missing
+    header means "photo", so v3 pages/clients keep working.
+    """
+    kind = request.headers.get("x-capture-kind", "photo")
+    return kind if kind in ("photo", "frame") else None
+
+
+async def _capture_upload_inner(request: Request, kind: str):
     # Revalidate after acquiring the upload lock and before reading
     # the request body.
     session = _capture_session_for_request(request)
@@ -1277,10 +1760,13 @@ async def _capture_upload_inner(request: Request):
             404,
         )
 
-    blocker = _capture_upload_blocker(session)
+    blocker = _capture_upload_blocker(session, kind)
     if blocker is not None:
         return blocker
 
+    max_bytes = (
+        MAX_FRAME_BYTES if kind == "frame" else MAX_IMAGE_BYTES
+    )
     content_length = request.headers.get("content-length")
 
     if content_length is not None:
@@ -1292,7 +1778,7 @@ async def _capture_upload_inner(request: Request):
         if declared_bytes < 0:
             return _capture_error("Invalid Content-Length.", 400)
 
-        if declared_bytes > MAX_IMAGE_BYTES:
+        if declared_bytes > max_bytes:
             return _capture_error(
                 "The uploaded image is too large.",
                 413,
@@ -1304,7 +1790,7 @@ async def _capture_upload_inner(request: Request):
     async for chunk in request.stream():
         total_bytes += len(chunk)
 
-        if total_bytes > MAX_IMAGE_BYTES:
+        if total_bytes > max_bytes:
             return _capture_error(
                 "The uploaded image is too large.",
                 413,
@@ -1342,29 +1828,59 @@ async def _capture_upload_inner(request: Request):
                 404,
             )
 
-        blocker = _capture_upload_blocker(session)
+        blocker = _capture_upload_blocker(session, kind)
         if blocker is not None:
             return blocker
 
-        session.queue.append(
-            QueuedImage(
-                data=image_data,
-                image_format=image_format,
-                expires_at=now + CAPTURE_IMAGE_TTL_SECONDS,
+        if kind == "frame":
+            session.frame_queue.append(
+                QueuedImage(
+                    data=image_data,
+                    image_format=image_format,
+                    expires_at=now + CAPTURE_FRAME_TTL_SECONDS,
+                    kind="frame",
+                    queued_at=now,
+                )
             )
-        )
-        session.photos_sent += 1
-        photos_sent = session.photos_sent
+            # Keep only the latest frames; older unretrieved
+            # frames are dropped (deleted) so Muse reacts to
+            # what is happening now, not a backlog.
+            del session.frame_queue[
+                :-MAX_QUEUED_FRAMES_PER_SESSION
+            ]
+            session.frames_sent += 1
+            # Frame uploads double as the companion heartbeat.
+            session.companion_last_frame_at = now
+            frames_sent = session.frames_sent
+            photos_sent = session.photos_sent
+        else:
+            session.queue.append(
+                QueuedImage(
+                    data=image_data,
+                    image_format=image_format,
+                    expires_at=now + CAPTURE_IMAGE_TTL_SECONDS,
+                    kind="photo",
+                    queued_at=now,
+                )
+            )
+            session.photos_sent += 1
+            photos_sent = session.photos_sent
+            frames_sent = session.frames_sent
 
     return JSONResponse(
         {
             "status": "received",
+            "kind": kind,
             "photos_sent": photos_sent,
             "photos_remaining": (
                 MAX_PHOTOS_PER_SESSION - photos_sent
             ),
+            "frames_sent": frames_sent,
+            "frames_remaining": (
+                MAX_FRAMES_PER_SESSION - frames_sent
+            ),
             "message": (
-                "Photo received. It will be deleted after Muse "
+                "Received. It will be deleted after Muse "
                 "retrieves it or when it expires."
             ),
         },
@@ -1373,6 +1889,10 @@ async def _capture_upload_inner(request: Request):
 
 
 async def capture_upload(request: Request):
+    kind = _capture_kind(request)
+    if kind is None:
+        return _capture_error("Invalid X-Capture-Kind.", 400)
+
     # Validate the session token before considering the upload slot.
     session = _capture_session_for_request(request)
 
@@ -1382,7 +1902,7 @@ async def capture_upload(request: Request):
             404,
         )
 
-    blocker = _capture_upload_blocker(session)
+    blocker = _capture_upload_blocker(session, kind)
     if blocker is not None:
         return blocker
 
@@ -1401,7 +1921,7 @@ async def capture_upload(request: Request):
     await _capture_upload_lock.acquire()
 
     try:
-        return await _capture_upload_inner(request)
+        return await _capture_upload_inner(request, kind)
     finally:
         _capture_upload_lock.release()
 
@@ -1543,8 +2063,10 @@ class BearerAuth:
             # /health remains public for Render.
             # The capture page itself contains no secret. Its
             # validation and upload endpoints require the random,
-            # short-lived capture session token (multi-photo, but
-            # capped at 10 photos and 15 minutes). Every other
+            # short-lived capture session token (capped at 10
+            # photos, 5 clips, 200 companion frames, 15 minutes;
+            # frames reuse /capture/upload, no new public route).
+            # Every other
             # path, including /mcp, requires bearer authentication.
             is_public_health = (
                 scope["type"] == "http"
