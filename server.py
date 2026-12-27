@@ -5,23 +5,13 @@ import os
 
 from ddgs import DDGS
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
-import 
-
-mcp = FastMCP(
-    "Muse Research",
-    transport_security=TransportSecuritySettings(
-        allowed_hosts=[
-            "muse-research.onrender.com",
-            "muse-research.onrender.com:*",
-        ],
-    ),
-)
 
 
-from mcp.server.transport_security import TransportSecuritySettings
+mcp = FastMCP("Muse Research")
 
 @mcp.tool()
 async def search_web(query: str) -> dict:
