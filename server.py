@@ -8,10 +8,20 @@ from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
-import uvicorn
+import 
 
-mcp = FastMCP("Muse Research")
+mcp = FastMCP(
+    "Muse Research",
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[
+            "muse-research.onrender.com",
+            "muse-research.onrender.com:*",
+        ],
+    ),
+)
 
+
+from mcp.server.transport_security import TransportSecuritySettings
 
 @mcp.tool()
 async def search_web(query: str) -> dict:
